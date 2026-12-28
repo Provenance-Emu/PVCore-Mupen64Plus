@@ -107,6 +107,10 @@
 @property (nonatomic, strong) PVMupenFrame *catalystFrame;
 @property (nonatomic, strong) PVMupenFrame *presentedFrame;
 @property (nonatomic, strong) NSArray<PVMupenFrame *> *framePool;
+/// Guards the three frame properties above. It must not be `@synchronized (self)`:
+/// the emulation loop holds that monitor for the whole of `executeFrame`, which
+/// waits on the Mupen thread, so a swap or a draw that needed it stalled the boot.
+@property (nonatomic, strong) NSLock *catalystFrameLock;
 #endif
 #else
 @interface PVMupenBridge () <PVN64SystemResponderClient, GLKViewDelegate>
@@ -214,6 +218,9 @@ extern const void *PVMupenReadGL(void *renderer, int width, int height);
     if (self = [super init]) {
         mupenWaitToBeginFrameSemaphore = dispatch_semaphore_create(0);
         coreWaitToEndFrameSemaphore    = dispatch_semaphore_create(0);
+#if TARGET_OS_MACCATALYST
+        _catalystFrameLock = [NSLock new];
+#endif
 
         [self calculateSize];
 //        controllerMode = {PLUGIN_MEMPAK, PLUGIN_MEMPAK, PLUGIN_MEMPAK, PLUGIN_MEMPAK};
@@ -873,21 +880,21 @@ static const NSTimeInterval kMupenPALRefreshRate  = 50.0;
         // frame Metal is reading, even when it skips a presentation tick.
         if (!self.framePool) self.framePool = @[[PVMupenFrame new], [PVMupenFrame new], [PVMupenFrame new]];
         PVMupenFrame *next = nil;
-        @synchronized (self) {
-            for (PVMupenFrame *slot in self.framePool) {
-                if (slot != self.presentedFrame && slot != self.catalystFrame) {
-                    next = slot;
-                    break;
-                }
+        [self.catalystFrameLock lock];
+        for (PVMupenFrame *slot in self.framePool) {
+            if (slot != self.presentedFrame && slot != self.catalystFrame) {
+                next = slot;
+                break;
             }
         }
+        [self.catalystFrameLock unlock];
         next.size = CGSizeMake(width, height);
         size_t length = (size_t)width * height * 4;
         if (next.pixels.length != length) next.pixels = [NSMutableData dataWithLength:length];
         memcpy(next.pixels.mutableBytes, frame, length);
-        @synchronized (self) {
-            self.catalystFrame = next;
-        }
+        [self.catalystFrameLock lock];
+        self.catalystFrame = next;
+        [self.catalystFrameLock unlock];
     }
 #else
     [self.renderDelegate didRenderFrameOnAlternateThread];
@@ -900,17 +907,18 @@ static const NSTimeInterval kMupenPALRefreshRate  = 50.0;
 }
 
 - (const void *)catalystVideoBuffer {
-    @synchronized (self) {
-        self.presentedFrame = self.catalystFrame;
-        return self.presentedFrame.pixels.bytes;
-    }
+    [self.catalystFrameLock lock];
+    self.presentedFrame = self.catalystFrame;
+    const void *bytes = self.presentedFrame.pixels.bytes;
+    [self.catalystFrameLock unlock];
+    return bytes;
 }
 
 - (CGSize)catalystBufferSize {
-    @synchronized (self) {
-        PVMupenFrame *frame = self.presentedFrame ?: self.catalystFrame;
-        return frame ? frame.size : CGSizeMake(self.videoWidth, self.videoHeight);
-    }
+    [self.catalystFrameLock lock];
+    PVMupenFrame *frame = self.presentedFrame ?: self.catalystFrame;
+    [self.catalystFrameLock unlock];
+    return frame ? frame.size : CGSizeMake(self.videoWidth, self.videoHeight);
 }
 #endif
 
